@@ -51,7 +51,7 @@ echo "== HOME:    $T/home"
 	env -i PATH=/usr/bin:/bin HOME="$T/home" XDG_CONFIG_HOME="$T/home/.config" \
 	    XDG_DATA_HOME="$T/home/.local/share" XDG_CACHE_HOME="$T/cc" \
 	    XDG_RUNTIME_DIR="$T/runtime" LANG=C \
-	    LD_LIBRARY_PATH="$ROOT/ubuntu12_64:$ROOT/steamrt64" \
+	    LD_LIBRARY_PATH="$ROOT/steamrt64:$ROOT/ubuntu12_64" \
 	    LD_AUDIT="$LIB" \
 	    SLSSTEAM_ATTESTATION_FILE="$T/attestation.jsonl" \
 	    timeout 90 "$T/bin/steam" "$CLIENT" "$UI" "${SLSM_LOADTEST_SETTLE:-2}"

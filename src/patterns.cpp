@@ -876,8 +876,8 @@ static void autoResolveIpcFrameRoots()
 		{
 			static constexpr uint32_t userStatsPivots[] =
 			{
-				0x84EDDC, 0x85DE33, 0x85E5D6, 0xF7452C,
-				0xF991AC, 0xF9B9E3, 0xFF7DFB, 0xFF94F2,
+				0x84EDDC, 0x85E5D6, 0x8C4919, 0x383F36, 0x1B15B6,
+				0x13C155, 0xBDA621, 0xB3459D, 0xB9E14C, 0x67B1F2,
 			};
 			idx = resolveByPivots(
 				userStatsPivots, std::size(userStatsPivots), 4);

@@ -93,15 +93,24 @@ namespace PatternsX64
 			{ "CSteamEngine::m_pUser",
 			  "4C 03 A5 ? ? ? ? 48 89 DF 4C 89 E2 E8 ? ? ? ? 49 8B 74 24",
 			  Follow::None, {} },
+			// Dec 2026 client (steamclient.so BuildID 59231c09): the old
+			// `mov rax,rbp; xor ebp,ebp` is gone.  The function is the one holding the
+			// only xref of its own "CheckAppOwnership" VPROF string; its prologue now
+			// saves the info pointer (rdx) in rbp and pushes r13/r12 too.  The frame
+			// size is wildcarded, the match is unique and starts at the entry point.
 			{ "CUser::CheckAppOwnership",
-			  "48 89 E8 31 ED",
-			  Follow::PrologueUpwards, { 0xD6, 0x89, 0x49, 0x56, 0x41, 0x57, 0x41 } },
+			  "41 57 41 56 41 55 41 54 55 48 89 D5 53 48 81 EC ? ? ? ? 48 8B 05",
+			  Follow::None, {} },
 			{ "CUser::PostCallbackToAppId",
 			  "44 3B 69 ? 41 89 C5",
 			  Follow::PrologueUpwards, { 0x55, 0x41, 0x56, 0x41, 0x57, 0x41 } },
 			{ "IClientUtils::m_PipeIndex",
 			  "8B B7 ? ? ? ? 64 48 8B 1C 25 ? ? ? ? 48 89 5C 24 ? 48 89 FB 48 81 EF",
 			  Follow::None, {} },
+			// Roots refreshed on the Dec 2026 client.  Each dispatcher was identified by
+			// the IClient* method names its body references (e.g. GetAppsInFolder for
+			// AppManager, IsCloudEnabledForApp for RemoteStorage), not by root proximity:
+			// AppManager and UserStats moved far beyond the nearest-root band.
 			// IPC interface dispatchers: `call <read hash>; mov eax,[rbp-x]; cmp eax,ROOT`
 			// at the head of a function that CSteamEngine's interface switch
 			// calls on the embedded interface object.  ROOT is the median of the
@@ -110,28 +119,28 @@ namespace PatternsX64
 			// within 0x10000, or the high-24 pivot fingerprint).  The trailing
 			// four bytes MUST stay the root, as for the i386 table.
 			{ "IClientAppManager::RunIPCFrame",
-			  "E8 ? ? ? ? 8B 85 ? ? ? ? 3D B4 85 0A 7A",
+			  "E8 ? ? ? ? 8B 85 ? ? ? ? 3D A3 20 DD 7B",
 			  Follow::PrologueUpwards, { 0xE5, 0x89, 0x48, 0x55 } },
 			{ "IClientApps::RunIPCFrame",
-			  "E8 ? ? ? ? 8B 85 ? ? ? ? 3D 33 9C 88 A6",
+			  "E8 ? ? ? ? 8B 85 ? ? ? ? 3D CF 9C 88 A6",
 			  Follow::PrologueUpwards, { 0xE5, 0x89, 0x48, 0x55 } },
 			{ "IClientRemoteStorage::RunIPCFrame",
-			  "E8 ? ? ? ? 8B 85 ? ? ? ? 3D 5C DD 12 87",
+			  "E8 ? ? ? ? 8B 85 ? ? ? ? 3D 75 DD 12 87",
 			  Follow::PrologueUpwards, { 0xE5, 0x89, 0x48, 0x55 } },
 			{ "IClientUser::RunIPCFrame",
 			  "E8 ? ? ? ? 8B 85 ? ? ? ? 3D 83 63 5B 73",
 			  Follow::PrologueUpwards, { 0xE5, 0x89, 0x48, 0x55 } },
 			{ "IClientUGC::RunIPCFrame",
-			  "E8 ? ? ? ? 8B 85 ? ? ? ? 3D 41 0C D2 71",
+			  "E8 ? ? ? ? 8B 85 ? ? ? ? 3D A0 0F D2 71",
 			  Follow::PrologueUpwards, { 0xE5, 0x89, 0x48, 0x55 } },
 			{ "IClientUserStats::RunIPCFrame",
-			  "E8 ? ? ? ? 8B 85 ? ? ? ? 3D 62 D6 E5 85",
+			  "E8 ? ? ? ? 8B 85 ? ? ? ? 3D 9D 19 49 8C",
 			  Follow::PrologueUpwards, { 0xE5, 0x89, 0x48, 0x55 } },
 			// Same shape as the others on x86_64 (the i386 Utils dispatcher had a
 			// different one).  CSteamEngine passes `this+0x1118` -- its IClientUtils
 			// base -- to this function from its interface switch.
 			{ "IClientUtils::RunIPCFrame",
-			  "E8 ? ? ? ? 8B 85 ? ? ? ? 3D 3B EB 7E 7F",
+			  "E8 ? ? ? ? 8B 85 ? ? ? ? 3D 3D EB 7E 7F",
 			  Follow::PrologueUpwards, { 0xE5, 0x89, 0x48, 0x55 } },
 			// Virtual methods, found through RTTI.  Slot numbers are the method order
 			// of the interface, identical on i386 and x86_64 (checked against the
@@ -161,8 +170,12 @@ namespace PatternsX64
 			  "24CSteamMatchMakingServers", "", 7 },
 			// Plain functions, same bytes as AceSLS/SLSsteam; both are called, not
 			// hooked, by Moon with the same argument shapes as SLSsteam's calls.
+			// Dec 2026 client: the bare form matches three sites, two of them in
+			// CClientJobPostLogon reaching the real PostCallback (the one carrying the
+			// "Don't post callbacks to WinUI" string) and a third, in game-server code,
+			// reaching a sibling.  The cmp after the `mov r13,[r14+disp]` keeps the two.
 			{ "CSteamEngine::PostCallback",
-			  "E8 ? ? ? ? 4D 8B AE",
+			  "E8 ? ? ? ? 4D 8B AE ? ? ? ? 41 80 BE",
 			  Follow::Relative, {} },
 			{ "IClientUser::UpdateAppOwnershipTicket",
 			  "41 89 CD 83 FD",
@@ -170,7 +183,7 @@ namespace PatternsX64
 			// steamui.so.  The ping-response interface is the base of CGameInfoDialog
 			// at +8; its slot 0 is an adjustor thunk to the real ServerResponded.
 			{ "ISteamMatchmakingPingResponse::ServerResponded", "", Follow::VtableSlot, {},
-			  "15CGameInfoDialog", "29ISteamMatchmakingPingResponse", 0, {}, {}, true },
+			  "15CGameInfoDialog", "30IClientMatchmakingPingResponse", 0, {}, {}, true },
 			// CRemoteClientManager's primary vtable: slot 3 references its own VPROF
 			// scope name "CRemoteClientManager::RecvPkt".
 			{ "CRemoteClientManager::RecvPkt", "", Follow::VtableSlot, {},
@@ -243,7 +256,7 @@ namespace PatternsX64
 			// FillInAppOverview (i386: +0x18, so +4 for the vtable pointer). The destination
 			// register is the wildcard, the displacement and what follows are pinned.
 			{ "CSteamApp::OwnershipFlagsReference",
-			  "41 8B ? 1C 48 8B BD ? ? ? ? 48 8D 35 ? ? ? ? E8",
+			  "41 8B ? 1C 48 8D 35 ? ? ? ? 4C 89 FF E8",
 			  Follow::None, {}, "", "", -1, {}, {}, true },
 			// License refresh helpers (CUser methods, `this` in rdi).  Found through the i386 twins:
 			// Mark has 5 direct callers on both sides and the same murmur-style hash of the package
@@ -264,7 +277,7 @@ namespace PatternsX64
 			// 0x11e20d0 stores the vtable at 0x316b2a8 and has this one caller.  AppInfo-style in-place
 			// decoding: the displacement is read from the instruction, never pinned here.
 			{ "CUser::m_CompatManager",
-			  "48 8D 83 ? ? 00 00 48 89 DE 48 89 C7 48 89 84 24 ? ? 00 00 E8 ? ? ? ? 66 0F 6F 1D ? ? ? ? 48 89 DE 48 C7 83 ? ? 00 00 FF FF FF FF",
+			  "48 8D 83 ? ? 00 00 48 89 DE 48 89 C7 48 89 84 24 ? ? 00 00 E8 ? ? ? ? 66 0F 6F ? ? ? ? ? 48 89 DE 48 C7 83 ? ? 00 00 FF FF FF FF",
 			  Follow::None, {} },
 			// Parental controls.  The settings receiver (i386 twin 0x1abe750) is the one function
 			// with its three log lines; arguments (instance, settings, len, signature, len, a6, a7)
@@ -283,7 +296,7 @@ namespace PatternsX64
 			// (i386 twin 0x1bcdb70); the hook only logs its result.
 			{ "CAPIJob::GetPlayerStats", "", Follow::StringXref, {},
 			  "", "", -1, {}, {}, false, {},
-			  { "Player.GetUserStats#1", "Unexpected StatID %hu for GameID %llu",
+			  { "Player.GetUserStats#1", "Unexpected StatID %hu for GameID %u",
 			    "[AppID %u] CAPIJobRequestUserStats - updated schema from server" } },
 			// i386 twin 0x133cc30: 8 direct callers on both sides; its sibling that shares
 			// the log line has 2.
@@ -307,7 +320,7 @@ namespace PatternsX64
 			  "48 39 ? 20 75 ? 48 8B ? 08 48 39 ? 28 75 ? 8B ? 10 39 ? 30",
 			  Follow::None, {} },
 			{ "CAppInfoCache::SkipFlagReference",
-			  "0F B6 ? 14 48 83 ? 01 20 ? 24 ? 39 ? ?",
+			  "0F B6 ? 14 E9 ? ? ? ? 48 8B 44 24 48",
 			  Follow::None, {} },
 			// i386 twin 0x11716f0, one direct caller on both sides.
 			{ "CAppInfoCache::ThreadedReadFromDisk", "", Follow::StringXref, {},
