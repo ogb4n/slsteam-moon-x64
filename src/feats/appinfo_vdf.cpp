@@ -4,6 +4,7 @@
 
 #include "appinfo_vdf.hpp"
 #include "appinfo_provision.hpp"
+#include "appinfo_shards.hpp"
 
 #include "../config.hpp"
 #include "../globals.hpp"
@@ -26,8 +27,11 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <map>
+#include <memory>
 #include <openssl/sha.h>
 #include <dlfcn.h>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -1009,6 +1013,313 @@ bool publishCheckedIfUnchanged(const std::string& path,
 	return true;
 }
 
+// ---------------------------------------------------------------------------
+// Storage backends.  Steam clients up to December 2026 keep one appinfo.vdf
+// (v41); newer ones keep 256 shards in the `appinfo/` directory next to it.
+// The public functions below work on a Store and do not care which.
+// ---------------------------------------------------------------------------
+
+enum class PublishMode
+{
+	Checked,      // unconditional write, verified afterwards (single app)
+	Snapshotted,  // rollback copy, then conditional write
+	Conditional,  // conditional write only
+};
+
+class Store
+{
+public:
+	virtual ~Store() = default;
+	virtual bool load(std::string& err) = 0;
+	virtual bool contains(uint32_t appid) = 0;
+	virtual bool merge(uint32_t appid, uint32_t changeNumber,
+	                   const std::string& sha, const std::string& wire,
+	                   bool& changed, std::string& err) = 0;
+	virtual bool publish(PublishMode mode, std::string& err) = 0;
+	// How many of `apps` (all merged successfully) are on disk after publish().
+	virtual size_t persisted(const std::vector<uint32_t>& apps,
+	                         bool publishOk) = 0;
+};
+
+class V41Store final : public Store
+{
+public:
+	explicit V41Store(std::string path) : path_(std::move(path)) {}
+
+	bool load(std::string& err) override
+	{
+		if (!readWithRecovery(path_, file_, err)) return false;
+		identified_ = AtomicFile::readIdentity(path_, identity_);
+		return true;
+	}
+
+	bool contains(uint32_t appid) override
+	{
+		return std::any_of(file_.apps.begin(), file_.apps.end(),
+			[appid](const AppEntry& e) { return e.appid == appid; });
+	}
+
+	bool merge(uint32_t appid, uint32_t changeNumber, const std::string& sha,
+	           const std::string& wire, bool& changed, std::string& err) override
+	{
+		return mergeAppImpl(file_, appid, changeNumber, sha, wire, changed, err);
+	}
+
+	bool publish(PublishMode mode, std::string& err) override
+	{
+		if (mode == PublishMode::Checked)
+			return publishChecked(path_, file_, err);
+		if (!identified_)
+		{
+			err = "cannot identify " + path_;
+			return false;
+		}
+		if (mode == PublishMode::Snapshotted &&
+		    !snapshotBeforeWrite(path_, err))
+			return false;
+		return publishCheckedIfUnchanged(path_, identity_, file_, err);
+	}
+
+	size_t persisted(const std::vector<uint32_t>& apps, bool publishOk) override
+	{
+		return publishOk ? apps.size() : 0;
+	}
+
+private:
+	std::string path_;
+	AppInfoFile file_;
+	AtomicFile::FileIdentity identity_{};
+	bool identified_ = false;
+};
+
+bool readWholeFile(const std::string& path, std::vector<uint8_t>& out)
+{
+	std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+	if (!ifs.is_open()) return false;
+	const std::streamsize size = ifs.tellg();
+	if (size < 0 || size > (1LL << 30)) return false;
+	out.resize(static_cast<size_t>(size));
+	ifs.seekg(0);
+	return size == 0 ||
+	       static_cast<bool>(ifs.read(reinterpret_cast<char*>(out.data()), size));
+}
+
+// `dir` is `<Steam>/appcache/appinfo`.  Each shard is its own file with its own
+// checksums, so each is read, edited and published independently; a failure on
+// one shard never leaves another one invalid.
+class ShardStore final : public Store
+{
+public:
+	explicit ShardStore(std::string dir) : dir_(std::move(dir)) {}
+
+	bool load(std::string&) override { return true; }
+
+	bool contains(uint32_t appid) override
+	{
+		std::string err;
+		Slot* slot = open(AppInfoShards::shardIndexOf(appid), err);
+		return slot && AppInfoShards::findRecord(slot->shard, appid) != nullptr;
+	}
+
+	bool merge(uint32_t appid, uint32_t changeNumber, const std::string& sha,
+	           const std::string& wire, bool& changed, std::string& err) override
+	{
+		changed = false;
+		if (sha.size() != 20)
+		{
+			err = "sha must be 20 bytes";
+			return false;
+		}
+		if (wire.empty())
+		{
+			err = "wire buffer empty";
+			return false;
+		}
+		Slot* slot = open(AppInfoShards::shardIndexOf(appid), err);
+		if (!slot) return false;
+
+		const AppInfoShards::Record* existing =
+			AppInfoShards::findRecord(slot->shard, appid);
+		if (existing && existing->changeNumber() == changeNumber &&
+		    std::memcmp(existing->picsSha(), sha.data(), 20) == 0)
+		{
+			g_pLog->debug("AppInfoVdf: app=%u already up-to-date (change=%u), "
+			              "skipping\n", appid, changeNumber);
+			return true;
+		}
+
+		// The wire translator interns into an AppInfoFile; lend it this shard's
+		// table and take it back only once the result validated.
+		AppInfoFile scratch;
+		scratch.strings = slot->shard.table.strings;
+		scratch.stringIndex = slot->shard.table.stringIndex;
+		std::vector<uint8_t> indexed;
+		if (!translateWireToIndexed(wire, scratch, indexed, err) ||
+		    !validateGeneratedVdf(indexed, scratch, err))
+		{
+			g_pLog->warn("AppInfoVdf: shard record for app=%u rejected: %s\n",
+			             appid, err.c_str());
+			return false;
+		}
+		AppInfoShards::StringTable table;
+		table.strings = std::move(scratch.strings);
+		table.stringIndex = std::move(scratch.stringIndex);
+		std::string commonType;
+		uint32_t parent = 0;
+		if (!AppInfoShards::describeKv(indexed.data(), indexed.size(), table,
+		                               commonType, parent))
+		{
+			err = "generated KV could not be described";
+			return false;
+		}
+
+		AppInfoShards::Record rec;
+		rec.appid = appid;
+		if (existing)
+		{
+			// Keep what Steam recorded (update time, token, type words) and
+			// change only what this transaction is about.
+			rec.info = existing->info;
+			std::memcpy(rec.info.data(), &changeNumber, sizeof(changeNumber));
+			std::memcpy(rec.info.data() + 17, sha.data(), 20);
+		}
+		else
+		{
+			rec.info = AppInfoShards::buildInfo(
+				changeNumber, 0,
+				reinterpret_cast<const uint8_t*>(sha.data()),
+				AppInfoShards::typeFlagsFor(commonType), parent);
+		}
+		rec.blob.resize(AppInfoShards::BLOB_SHA_BYTES);
+		sha1(indexed.data(), indexed.size(), rec.blob.data());
+		rec.blob.insert(rec.blob.end(), indexed.begin(), indexed.end());
+
+		slot->shard.table = std::move(table);
+		const bool replaced = AppInfoShards::upsertRecord(slot->shard, std::move(rec));
+		slot->changed = true;
+		changed = true;
+		g_pLog->debug("AppInfoVdf: injected app=%u change=%u into %s (%s)\n",
+		              appid, changeNumber,
+		              AppInfoShards::shardFileName(slot->shard.index).c_str(),
+		              replaced ? "replaced" : "inserted");
+		return true;
+	}
+
+	bool publish(PublishMode, std::string& err) override
+	{
+		bool allOk = true;
+		for (auto& [index, slot] : slots_)
+		{
+			if (!slot.changed) continue;
+			if (!publishSlot(index, slot, err))
+			{
+				g_pLog->warn("AppInfoVdf: shard %s not published: %s\n",
+				             AppInfoShards::shardFileName(index).c_str(),
+				             err.c_str());
+				failed_.insert(index);
+				allOk = false;
+			}
+		}
+		return allOk;
+	}
+
+	size_t persisted(const std::vector<uint32_t>& apps, bool) override
+	{
+		size_t kept = 0;
+		for (const uint32_t appid : apps)
+			if (failed_.count(AppInfoShards::shardIndexOf(appid)) == 0) ++kept;
+		return kept;
+	}
+
+private:
+	struct Slot
+	{
+		AppInfoShards::Shard shard;
+		AtomicFile::FileIdentity identity{};
+		bool changed = false;
+	};
+
+	std::string shardPath(uint32_t index) const
+	{
+		return dir_ + "/" + AppInfoShards::shardFileName(index);
+	}
+
+	Slot* open(uint32_t index, std::string& err)
+	{
+		const auto it = slots_.find(index);
+		if (it != slots_.end()) return &it->second;
+
+		// Steam writes all 256 shards; a missing or damaged one is Steam's to
+		// repair, not ours to guess at.
+		const std::string path = shardPath(index);
+		std::vector<uint8_t> bytes;
+		Slot slot;
+		if (!readWholeFile(path, bytes) ||
+		    !AtomicFile::readIdentity(path, slot.identity))
+		{
+			err = "cannot read " + path;
+			return nullptr;
+		}
+		if (!AppInfoShards::parse(bytes, index, slot.shard, err))
+		{
+			err = path + ": " + err;
+			return nullptr;
+		}
+		return &slots_.emplace(index, std::move(slot)).first->second;
+	}
+
+	bool publishSlot(uint32_t index, Slot& slot, std::string& err)
+	{
+		const auto bytes = AppInfoShards::serialize(slot.shard);
+		AppInfoShards::Shard check;
+		if (!AppInfoShards::parse(bytes, index, check, err))
+		{
+			err = "pre-publish validation failed: " + err;
+			return false;
+		}
+
+		const std::string path = shardPath(index);
+		const std::string snapshotDir = dir_ + ".slssteam-previous";
+		std::error_code ec;
+		std::filesystem::create_directories(snapshotDir, ec);
+		if (!ec)
+			std::filesystem::copy_file(
+				path, snapshotDir + "/" + AppInfoShards::shardFileName(index),
+				std::filesystem::copy_options::overwrite_existing, ec);
+		if (ec)
+		{
+			err = "cannot create rollback snapshot: " + ec.message();
+			return false;
+		}
+		return AtomicFile::writeIfUnchanged(
+			path, slot.identity,
+			reinterpret_cast<const char*>(bytes.data()), bytes.size(), err);
+	}
+
+	std::string dir_;
+	std::map<uint32_t, Slot> slots_;
+	std::set<uint32_t> failed_;
+};
+
+bool isShardDirectory(const std::string& path)
+{
+	std::error_code ec;
+	return std::filesystem::is_directory(path, ec);
+}
+
+std::unique_ptr<Store> openStore(const std::string& path)
+{
+	if (isShardDirectory(path)) return std::make_unique<ShardStore>(path);
+	return std::make_unique<V41Store>(path);
+}
+
+// Kept outside the shard directory so Steam never finds our files in it.
+std::string storeLockPath(const std::string& path)
+{
+	return isShardDirectory(path) ? path + ".slssteam.lock"
+	                              : appInfoLockPath(path);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -1019,14 +1330,22 @@ std::string findExistingPath()
 {
 	const char* home = std::getenv("HOME");
 	if (!home) return {};
-	static const char* suffixes[] = {
-		"/.steam/steam/appcache/appinfo.vdf",
-		"/.steam/debian-installation/appcache/appinfo.vdf",
-		"/.local/share/Steam/appcache/appinfo.vdf",
+	static const char* roots[] = {
+		"/.steam/steam/appcache",
+		"/.steam/debian-installation/appcache",
+		"/.local/share/Steam/appcache",
 	};
-	for (const char* suffix : suffixes)
+	// Clients since December 2026 shard the cache into appcache/appinfo/; the
+	// monolithic file left behind by an older client is stale by then.
+	for (const char* root : roots)
 	{
-		const std::string candidate = std::string(home) + suffix;
+		const std::string dir = std::string(home) + root + "/appinfo";
+		if (std::filesystem::exists(dir + "/" + AppInfoShards::shardFileName(0)))
+			return dir;
+	}
+	for (const char* root : roots)
+	{
+		const std::string candidate = std::string(home) + root + "/appinfo.vdf";
 		if (std::filesystem::exists(candidate)) return candidate;
 	}
 	return {};
@@ -1038,17 +1357,17 @@ bool injectApp(const std::string& path,
                const std::string& sha,
                const std::string& wireBuffer)
 {
-	ProcessLock::FileLock lock(appInfoLockPath(path));
+	ProcessLock::FileLock lock(storeLockPath(path));
 	if (!lock.acquired())
 	{
 		g_pLog->info("AppInfoVdf: another writer owns %s; skipping app=%u\n",
-		              appInfoLockPath(path).c_str(), appid);
+		              storeLockPath(path).c_str(), appid);
 		return false;
 	}
 
 	std::string err;
-	AppInfoFile file;
-	if (!readWithRecovery(path, file, err))
+	const auto store = openStore(path);
+	if (!store->load(err))
 	{
 		g_pLog->warn("AppInfoVdf: cannot read %s for app=%u: %s\n",
 		             path.c_str(), appid, err.c_str());
@@ -1056,14 +1375,13 @@ bool injectApp(const std::string& path,
 	}
 
 	bool changed = false;
-	if (!mergeAppImpl(file, appid, changeNumber, sha, wireBuffer,
-	                  changed, err))
+	if (!store->merge(appid, changeNumber, sha, wireBuffer, changed, err))
 	{
 		g_pLog->warn("AppInfoVdf: injectApp(%u) failed: %s\n",
 		              appid, err.c_str());
 		return false;
 	}
-	if (changed && !publishChecked(path, file, err))
+	if (changed && !store->publish(PublishMode::Checked, err))
 	{
 		g_pLog->warn("AppInfoVdf: publish app=%u failed: %s\n",
 		             appid, err.c_str());
@@ -1084,11 +1402,11 @@ int injectAllCached(const std::string& path)
 	// an untrustworthy lock path must not silently cost the whole pass. The
 	// publish below is conditional on the file identity captured after the read,
 	// so proceeding without a trusted lock cannot clobber a competing writer.
-	ProcessLock::FileLock lock(appInfoLockPath(path));
+	ProcessLock::FileLock lock(storeLockPath(path));
 	if (lock.heldByAnother())
 	{
 		g_pLog->info("AppInfoVdf: another writer owns %s; skipping cache splice\n",
-		              appInfoLockPath(path).c_str());
+		              storeLockPath(path).c_str());
 		return 0;
 	}
 
@@ -1099,19 +1417,12 @@ int injectAllCached(const std::string& path)
 		return 0;
 	}
 
-	AppInfoFile file;
+	const auto store = openStore(path);
 	std::string readError;
-	if (!readWithRecovery(path, file, readError))
+	if (!store->load(readError))
 	{
 		g_pLog->warn("AppInfoVdf: refusing to modify %s: %s\n",
 		             path.c_str(), readError.c_str());
-		return 0;
-	}
-	AtomicFile::FileIdentity inputIdentity{};
-	if (!AtomicFile::readIdentity(path, inputIdentity))
-	{
-		g_pLog->warn("AppInfoVdf: cannot identify %s for the cache splice\n",
-		             path.c_str());
 		return 0;
 	}
 
@@ -1150,6 +1461,7 @@ int injectAllCached(const std::string& path)
 			  return a.path < b.path;
 	          });
 
+	std::vector<uint32_t> mergedApps;
 	int injected = 0;
 	bool changed = false;
 	for (const auto& record : metadata)
@@ -1173,10 +1485,10 @@ int injectAllCached(const std::string& path)
 			continue;
 		}
 		bool entryChanged = false;
-		if (mergeAppImpl(file, cb.appid, cb.change_number, cb.sha, cb.buffer,
+		if (store->merge(cb.appid, cb.change_number, cb.sha, cb.buffer,
 		                 entryChanged, err))
 		{
-			++injected;
+			mergedApps.push_back(cb.appid);
 			changed = changed || entryChanged;
 		}
 		else
@@ -1191,13 +1503,15 @@ int injectAllCached(const std::string& path)
 		// publish conditionally. The unconditional write this replaced was the
 		// reason the lock had to be treated as mandatory here.
 		std::string writeError;
-		if (!snapshotBeforeWrite(path, writeError) ||
-			!publishCheckedIfUnchanged(path, inputIdentity, file, writeError))
-		{
-			g_pLog->warn("AppInfoVdf: transaction aborted after %d entries: %s\n",
-			             injected, writeError.c_str());
-			return 0;
-		}
+		const bool ok = store->publish(PublishMode::Snapshotted, writeError);
+		if (!ok)
+			g_pLog->warn("AppInfoVdf: transaction aborted after %zu entries: %s\n",
+			             mergedApps.size(), writeError.c_str());
+		injected = static_cast<int>(store->persisted(mergedApps, ok));
+	}
+	else
+	{
+		injected = static_cast<int>(mergedApps.size());
 	}
 	if (injected > 0)
 	{
@@ -1217,11 +1531,11 @@ int injectCachedApps(const std::string& path,
 	// compare-and-swap on the file identity, so proceeding without a trusted
 	// lock cannot corrupt the file: a competing writer changes the identity and
 	// the publish aborts cleanly instead.
-	ProcessLock::FileLock lock(appInfoLockPath(path));
+	ProcessLock::FileLock lock(storeLockPath(path));
 	if (lock.heldByAnother())
 	{
 		g_pLog->info("AppInfoVdf: another writer owns %s; skipping live splice\n",
-		             appInfoLockPath(path).c_str());
+		             storeLockPath(path).c_str());
 		return 0;
 	}
 	ProcessLock::FileLock cacheLock(AppInfoProvision::cacheLockPath(), false);
@@ -1231,25 +1545,18 @@ int injectCachedApps(const std::string& path,
 		return 0;
 	}
 
-	AppInfoFile file;
+	const auto store = openStore(path);
 	std::string readError;
-	if (!readWithRecovery(path, file, readError))
+	if (!store->load(readError))
 	{
 		g_pLog->warn("AppInfoVdf: cannot read %s for the live splice: %s\n",
 		             path.c_str(), readError.c_str());
 		return 0;
 	}
-	AtomicFile::FileIdentity inputIdentity{};
-	if (!AtomicFile::readIdentity(path, inputIdentity))
-	{
-		g_pLog->warn("AppInfoVdf: cannot identify %s for the live splice\n",
-		             path.c_str());
-		return 0;
-	}
 
 	const auto managed = g_config.managedAppIds.get();
 	const auto cacheDir = g_config.getDir() + "/cache";
-	int injected = 0;
+	std::vector<uint32_t> mergedApps;
 	bool changed = false;
 	for (const uint32_t appId : requestedApps)
 	{
@@ -1265,27 +1572,26 @@ int injectCachedApps(const std::string& path,
 			continue;
 		}
 		bool entryChanged = false;
-		if (!mergeAppImpl(file, cb.appid, cb.change_number, cb.sha, cb.buffer,
+		if (!store->merge(cb.appid, cb.change_number, cb.sha, cb.buffer,
 		                  entryChanged, err))
 		{
 			g_pLog->warn("AppInfoVdf: live splice could not merge app=%u: %s\n",
 			             appId, err.c_str());
 			continue;
 		}
-		++injected;
+		mergedApps.push_back(appId);
 		changed = changed || entryChanged;
 	}
 	if (changed)
 	{
 		std::string writeError;
-		if (!publishCheckedIfUnchanged(path, inputIdentity, file, writeError))
-		{
+		const bool ok = store->publish(PublishMode::Conditional, writeError);
+		if (!ok)
 			g_pLog->warn("AppInfoVdf: scoped transaction aborted: %s\n",
 			             writeError.c_str());
-			return 0;
-		}
+		return static_cast<int>(store->persisted(mergedApps, ok));
 	}
-	return injected;
+	return static_cast<int>(mergedApps.size());
 }
 
 int injectValidatedMetadataApps(
@@ -1308,20 +1614,23 @@ int injectValidatedMetadataAppsGuarded(
 	// Contention is the only reason to stand down; the publish below is a
 	// compare-and-swap on the file identity, so an untrustworthy lock path does
 	// not have to cost us the transaction.
-	ProcessLock::FileLock lock(appInfoLockPath(path));
+	ProcessLock::FileLock lock(storeLockPath(path));
 	if (lock.heldByAnother())
 	{
 		g_pLog->info("AppInfoVdf: another writer owns %s; skipping DLC metadata "
-		             "splice\n", appInfoLockPath(path).c_str());
+		             "splice\n", storeLockPath(path).c_str());
 		return 0;
 	}
 	if (guard != nullptr && !guard(context)) return 0;
 
-	AppInfoFile file;
+	const auto store = openStore(path);
 	std::string error;
-	if (!readWithRecovery(path, file, error)) return 0;
-	AtomicFile::FileIdentity inputIdentity{};
-	if (!AtomicFile::readIdentity(path, inputIdentity)) return 0;
+	if (!store->load(error))
+	{
+		g_pLog->warn("AppInfoVdf: cannot read %s for the DLC metadata splice: %s\n",
+		             path.c_str(), error.c_str());
+		return 0;
+	}
 
 	// One bad record must not cost every other app its DLC. Aborting the batch
 	// here discarded the whole splice for every managed base, and did it without
@@ -1329,6 +1638,7 @@ int injectValidatedMetadataAppsGuarded(
 	// the caller compare that against what it asked for.
 	bool changed = false;
 	int accounted = 0;
+	std::vector<uint32_t> mergedApps;
 	for (const MetadataApp& app : metadataApps)
 	{
 		if (app.appid == 0)
@@ -1336,10 +1646,7 @@ int injectValidatedMetadataAppsGuarded(
 			g_pLog->warn("AppInfoVdf: DLC metadata record has no appid; skipped\n");
 			continue;
 		}
-		const bool alreadyPresent = std::any_of(
-			file.apps.begin(), file.apps.end(),
-			[&app](const AppEntry& entry) { return entry.appid == app.appid; });
-		if (alreadyPresent)
+		if (store->contains(app.appid))
 		{
 			// Never downgrade an entry supplied by Steam (or a previous complete
 			// source) to metadata-only data: it may contain owned DLC depots,
@@ -1349,24 +1656,25 @@ int injectValidatedMetadataAppsGuarded(
 			continue;
 		}
 		bool entryChanged = false;
-		if (!mergeAppImpl(file, app.appid, app.changeNumber, app.sha,
+		if (!store->merge(app.appid, app.changeNumber, app.sha,
 		                  app.wireBuffer, entryChanged, error))
 		{
 			g_pLog->warn("AppInfoVdf: DLC metadata merge failed for app=%u: %s\n",
 			             app.appid, error.c_str());
 			continue;
 		}
-		++accounted;
+		mergedApps.push_back(app.appid);
 		changed = changed || entryChanged;
 	}
-	if (changed && !publishCheckedIfUnchanged(
-		path, inputIdentity, file, error))
+	if (changed)
 	{
-		g_pLog->warn("AppInfoVdf: DLC metadata transaction aborted: %s\n",
-		             error.c_str());
-		return 0;
+		const bool ok = store->publish(PublishMode::Conditional, error);
+		if (!ok)
+			g_pLog->warn("AppInfoVdf: DLC metadata transaction aborted: %s\n",
+			             error.c_str());
+		return accounted + static_cast<int>(store->persisted(mergedApps, ok));
 	}
-	return accounted;
+	return accounted + static_cast<int>(mergedApps.size());
 }
 
 #ifdef APPINFO_VDF_TESTING

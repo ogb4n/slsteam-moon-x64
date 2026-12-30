@@ -2,6 +2,7 @@
 
 #include "../src/config.hpp"
 #include "../src/feats/appinfo_provision.hpp"
+#include "../src/feats/appinfo_shards.hpp"
 #include "../src/feats/appinfo_vdf.hpp"
 #include "../src/feats/synthmark.hpp"
 #include "../src/log.hpp"
@@ -13,6 +14,7 @@
 
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <ctime>
 #include <fcntl.h>
 #include <filesystem>
@@ -118,6 +120,122 @@ bool metadataGuard(void* opaque) noexcept
 	auto& state = *static_cast<MetadataGuardState*>(opaque);
 	++state.calls;
 	return state.allow;
+}
+
+
+void makeEmptyShardDir(const std::string& dir)
+{
+	std::filesystem::remove_all(dir);
+	std::filesystem::create_directories(dir);
+	for (uint32_t i = 0; i < AppInfoShards::SHARD_COUNT; ++i)
+	{
+		AppInfoShards::Shard shard;
+		shard.index = i;
+		const auto bytes = AppInfoShards::serialize(shard);
+		std::string error;
+		assert(AtomicFile::write(
+			dir + "/" + AppInfoShards::shardFileName(i),
+			reinterpret_cast<const char*>(bytes.data()), bytes.size(), error));
+	}
+}
+
+bool loadShard(const std::string& dir, uint32_t appid, AppInfoShards::Shard& out)
+{
+	const uint32_t index = AppInfoShards::shardIndexOf(appid);
+	const auto bytes = readAll(dir + "/" + AppInfoShards::shardFileName(index));
+	std::string error;
+	return AppInfoShards::parse(
+		std::vector<uint8_t>(bytes.begin(), bytes.end()), index, out, error);
+}
+
+size_t shardFileCount(const std::string& dir)
+{
+	size_t count = 0;
+	for (const auto& entry : std::filesystem::directory_iterator(dir))
+		if (entry.is_regular_file()) ++count;
+	return count;
+}
+
+void testShardedCache(const std::string& root, const std::string& cacheDir)
+{
+	const std::string steamAppcache = root + "/.local/share/Steam/appcache";
+	const std::string dir = steamAppcache + "/appinfo";
+	std::filesystem::create_directories(steamAppcache);
+	makeEmptyShardDir(dir);
+	assert(AppInfoVdf::findExistingPath() == dir);
+
+	// Boot splice: two valid managed pairs land in their own shards and nothing
+	// else in the directory changes or appears.
+	assert(AppInfoVdf::injectAllCached(dir) == 2);
+	assert(shardFileCount(dir) == AppInfoShards::SHARD_COUNT);
+	AppInfoShards::Shard shard;
+	assert(loadShard(dir, 1001, shard));
+	const auto* rec = AppInfoShards::findRecord(shard, 1001);
+	assert(rec && rec->changeNumber() == 10);
+	assert(std::memcmp(rec->picsSha(), sha1Of(wireFor(456)).data(), 20) == 0);
+	uint8_t blobSha[20];
+	SHA1(rec->blob.data() + 20, rec->blob.size() - 20, blobSha);
+	assert(std::memcmp(blobSha, rec->blob.data(), 20) == 0);
+	assert(loadShard(dir, 1002, shard));
+	assert(AppInfoShards::findRecord(shard, 1002) != nullptr);
+	assert(std::filesystem::exists(
+		dir + ".slssteam-previous/" +
+		AppInfoShards::shardFileName(AppInfoShards::shardIndexOf(1001))));
+
+	// Second pass is a no-op on disk.
+	std::vector<std::string> before;
+	for (uint32_t i = 0; i < AppInfoShards::SHARD_COUNT; ++i)
+		before.push_back(readAll(dir + "/" + AppInfoShards::shardFileName(i)));
+	assert(AppInfoVdf::injectAllCached(dir) == 2);
+	for (uint32_t i = 0; i < AppInfoShards::SHARD_COUNT; ++i)
+		assert(readAll(dir + "/" + AppInfoShards::shardFileName(i)) == before[i]);
+
+	// Scoped runtime splice only touches what was asked for.
+	makeEmptyShardDir(dir);
+	assert(AppInfoVdf::injectCachedApps(
+		dir, std::unordered_set<uint32_t>{1001, 1003, 1004}) == 1);
+	assert(loadShard(dir, 1001, shard));
+	assert(AppInfoShards::findRecord(shard, 1001) != nullptr);
+	assert(loadShard(dir, 1002, shard));
+	assert(AppInfoShards::findRecord(shard, 1002) == nullptr);
+
+	// DLC metadata: inserted with the DLC type and its parent in the info tail,
+	// never replaced once present.
+	makeEmptyShardDir(dir);
+	const std::string dlcWire =
+		"\"appinfo\"\n{\n"
+		"\t\"appid\"\t\"2001\"\n"
+		"\t\"common\"\n\t{\n\t\t\"name\"\t\"Metadata DLC\"\n"
+		"\t\t\"type\"\t\"DLC\"\n\t}\n"
+		"\t\"extended\"\n\t{\n\t\t\"dlcforappid\"\t\"1001\"\n\t}\n"
+		"}\n";
+	const std::vector<AppInfoVdf::MetadataApp> metadataApps{{
+		.appid = 2001, .changeNumber = 77,
+		.sha = sha1Of(dlcWire), .wireBuffer = dlcWire}};
+	assert(AppInfoVdf::injectValidatedMetadataApps(dir, metadataApps) == 1);
+	assert(loadShard(dir, 2001, shard));
+	rec = AppInfoShards::findRecord(shard, 2001);
+	assert(rec);
+	uint32_t flags = 0, parent = 0;
+	std::memcpy(&flags, rec->info.data() + AppInfoShards::INFO_FIXED_BYTES, 4);
+	std::memcpy(&parent, rec->info.data() + AppInfoShards::INFO_FIXED_BYTES + 4, 4);
+	assert(flags == 0x20 && parent == 1001);
+	const auto metaBefore = readAll(
+		dir + "/" + AppInfoShards::shardFileName(AppInfoShards::shardIndexOf(2001)));
+	assert(AppInfoVdf::injectValidatedMetadataApps(dir, metadataApps) == 1);
+	assert(readAll(dir + "/" + AppInfoShards::shardFileName(
+		AppInfoShards::shardIndexOf(2001))) == metaBefore);
+
+	// A damaged shard is never overwritten.
+	makeEmptyShardDir(dir);
+	const std::string damaged = dir + "/" + AppInfoShards::shardFileName(
+		AppInfoShards::shardIndexOf(1001));
+	std::string damagedBytes = readAll(damaged);
+	damagedBytes[20] ^= 1;
+	std::string error;
+	assert(AtomicFile::write(damaged, damagedBytes, error));
+	assert(AppInfoVdf::injectApp(dir, 1001, 10, sha1Of(wireFor(456)), wireFor(456)) == false);
+	assert(readAll(damaged) == damagedBytes);
 }
 
 } // namespace
@@ -325,6 +443,8 @@ int main()
 	assert(SynthMark::unmark(cacheDir, 1006));
 	std::filesystem::remove(cacheDir + "/picsbuffer_1006.bin");
 	std::filesystem::remove(cacheDir + "/picsbuffer_1006.yaml");
+
+	testShardedCache(root, cacheDir);
 
 	// Simulate a torn/corrupt v41 file.  Keep the published snapshot as the
 	// rollback baseline so recovery is tested against a known-good file.
